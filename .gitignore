@@ -1,0 +1,16 @@
+/local/
+/.venv/
+__pycache__/
+*.pyc
+*.wav
+*.devlog
+*.log
+*.zeros.csv
+*.review.json
+*_seg[0-9][0-9][0-9].json
+*.npy
+*.npz
+secrets.yaml
+secrets.yml
+launcher-config.json
+voxceleb_resnet34_LM.onnx

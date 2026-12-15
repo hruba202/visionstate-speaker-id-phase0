@@ -1,0 +1,423 @@
+# Hardware values are from the Phase 0 brief. Compare with the production YAML before flashing.
+substitutions:
+  vs_ref: esphome-v1
+  vs_mic_gain: "1"
+  audio_rate: "48000"
+
+esphome:
+  name: ws35-speaker-test
+  friendly_name: WS35 Speaker Test
+  min_version: 2026.11.0
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          id(vs_stream).set_stream_enabled(id(stream_enabled).state);
+          ESP_LOGI("va", "stream_gain=%d", ${vs_mic_gain});
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+
+api:
+  encryption:
+    key: !secret esp_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: WS35 Speaker Test Setup
+    password: !secret ap_password
+
+captive_portal:
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/oleost/VisionState
+      ref: ${vs_ref}
+      path: esphome/components
+    components: [visionstate_stream]
+
+packages:
+  visionstate_diagnostics:
+    url: https://github.com/oleost/VisionState
+    ref: ${vs_ref}
+    files:
+      - esphome/packages/diagnostics.yaml
+
+i2c:
+  id: bus_a
+  sda: GPIO8
+  scl: GPIO7
+  frequency: 400kHz
+
+pca9554:
+  - id: board_expander
+    i2c_id: bus_a
+    address: 0x20
+
+i2s_audio:
+  - id: i2s_audio_bus
+    i2s_lrclk_pin: GPIO15
+    i2s_bclk_pin: GPIO13
+    i2s_mclk_pin: GPIO12
+    full_duplex: true
+
+audio_dac:
+  - platform: es8311
+    id: es8311_dac
+    i2c_id: bus_a
+    sample_rate: ${audio_rate}
+
+microphone:
+  - platform: i2s_audio
+    id: box_mic
+    i2s_audio_id: i2s_audio_bus
+    i2s_din_pin: GPIO14
+    adc_type: external
+    channel: left
+    sample_rate: ${audio_rate}
+    bits_per_sample: 16bit
+  - platform: resampler
+    id: voice_microphone
+    microphone:
+      microphone: box_mic
+      channels: [0]
+    sample_rate: 16000
+
+speaker:
+  - platform: i2s_audio
+    id: internal_speaker
+    i2s_audio_id: i2s_audio_bus
+    i2s_dout_pin: GPIO16
+    dac_type: external
+    audio_dac: es8311_dac
+    sample_rate: ${audio_rate}
+    bits_per_sample: 16bit
+    channel: stereo
+    buffer_duration: 100ms
+  - platform: mixer
+    id: mixing_speaker
+    output_speaker: internal_speaker
+    source_speakers:
+      - id: announcement_mixing_input
+      - id: media_mixing_input
+  - platform: resampler
+    id: announcement_resampler
+    output_speaker: announcement_mixing_input
+    sample_rate: ${audio_rate}
+  - platform: resampler
+    id: media_resampler
+    output_speaker: media_mixing_input
+    sample_rate: ${audio_rate}
+
+media_source:
+  - platform: audio_http
+    id: announcement_http
+  - platform: audio_http
+    id: media_http
+
+media_player:
+  - platform: speaker_source
+    name: Media Player
+    id: external_media_player
+    announcement_pipeline:
+      speaker: announcement_resampler
+      format: FLAC
+      num_channels: 1
+      sources: [announcement_http]
+    media_pipeline:
+      speaker: media_resampler
+      format: FLAC
+      num_channels: 2
+      sources: [media_http]
+    on_announcement:
+      - lambda: if (id(reply_pending)) id(reply_announced) = true;
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 20
+    on_state:
+      - if:
+          condition:
+            not:
+              media_player.is_announcing: external_media_player
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_mixing_input
+                decibel_reduction: 0
+                duration: 300ms
+
+visionstate_stream:
+  id: vs_stream
+  port: 8081
+  username: !secret vs_stream_username
+  password: !secret vs_stream_password
+  max_listeners: 1
+  microphone:
+    microphone: voice_microphone
+    gain_factor: ${vs_mic_gain}
+  microphone_sample_rate: 16000
+  listeners:
+    name: VisionState listening
+    entity_category: diagnostic
+
+globals:
+  - id: stream_paused
+    type: bool
+    initial_value: 'false'
+  - id: reply_pending
+    type: bool
+    initial_value: 'false'
+  - id: reply_announced
+    type: bool
+    initial_value: 'false'
+  - id: changing_engine
+    type: bool
+    initial_value: 'false'
+
+switch:
+  - platform: gpio
+    name: Speaker Enable
+    pin:
+      pca9554: board_expander
+      number: 7
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: stream_enabled
+    name: VisionState stream
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    on_turn_on:
+      - lambda: id(vs_stream).set_stream_enabled(true);
+    on_turn_off:
+      - lambda: id(vs_stream).set_stream_enabled(false);
+
+  - platform: template
+    id: vs_pause_for_assistant
+    name: VisionState pauses for the assistant
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    on_turn_off:
+      - script.execute: release_stream
+
+  - platform: template
+    id: mute_microphone
+    name: Mute microphone
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: ESP_LOGW("va", "ms=%lu mute_on", (unsigned long) millis());
+      - microphone.mute: voice_microphone
+      - script.execute: reset_wake_word
+    on_turn_off:
+      - lambda: ESP_LOGW("va", "ms=%lu mute_off", (unsigned long) millis());
+      - microphone.unmute: voice_microphone
+      - script.execute: reset_wake_word
+
+select:
+  - platform: template
+    id: wake_engine
+    name: Wake word engine location
+    options:
+      - On device
+      - In Home Assistant
+    initial_option: On device
+    restore_value: true
+    optimistic: true
+    on_value:
+      - lambda: ESP_LOGW("va", "ms=%lu wake_engine=%s", (unsigned long) millis(), x.c_str());
+      - script.execute: reset_wake_word
+
+script:
+  - id: start_wake_word
+    then:
+      - if:
+          condition:
+            and:
+              - voice_assistant.connected
+              - switch.is_off: mute_microphone
+              - not: voice_assistant.is_running
+              - lambda: return !id(changing_engine) && !id(reply_pending);
+          then:
+            - if:
+                condition:
+                  lambda: return id(wake_engine).current_option() == "On device";
+                then:
+                  - lambda: id(va).set_use_wake_word(false);
+                  - micro_wake_word.start:
+                      id: mww
+                else:
+                  - lambda: id(va).set_use_wake_word(true);
+                  - voice_assistant.start_continuous:
+
+  - id: reset_wake_word
+    mode: restart
+    then:
+      - lambda: id(changing_engine) = true;
+      - micro_wake_word.stop:
+          id: mww
+      - voice_assistant.stop:
+      - delay: 500ms
+      - lambda: id(changing_engine) = false;
+      - script.execute: start_wake_word
+
+  - id: pause_stream
+    then:
+      - lambda: |-
+          if (id(vs_pause_for_assistant).state && !id(stream_paused)) {
+            id(vs_stream).set_paused(true);
+            id(stream_paused) = true;
+            ESP_LOGW("va", "ms=%lu stream_paused", (unsigned long) millis());
+          }
+
+  - id: release_stream
+    then:
+      - lambda: |-
+          if (id(stream_paused)) {
+            id(vs_stream).set_paused(false);
+            id(stream_paused) = false;
+            ESP_LOGW("va", "ms=%lu stream_released", (unsigned long) millis());
+          }
+
+  - id: finish_reply
+    then:
+      - wait_until:
+          condition:
+            and:
+              - lambda: |-
+                  // HA can already be waiting for its next wake word.
+                  return (!id(reply_pending) || id(reply_announced)) &&
+                         (id(wake_engine).current_option() == "In Home Assistant" || !id(va).is_running());
+              - not: {media_player.is_announcing: external_media_player}
+              - not: {speaker.is_playing: announcement_mixing_input}
+      - script.stop: turn_timeout
+      - lambda: ESP_LOGW("va", "ms=%lu reply_finished", (unsigned long) millis());
+      - script.execute: complete_turn
+
+  - id: turn_timeout
+    mode: restart
+    then:
+      - delay: 60s
+      - lambda: ESP_LOGW("va", "ms=%lu turn_timeout", (unsigned long) millis());
+      - script.stop: finish_reply
+      - script.execute: reset_wake_word
+      - script.execute: complete_turn
+
+  - id: complete_turn
+    then:
+      - lambda: |-
+          id(reply_pending) = false;
+          id(reply_announced) = false;
+      - script.execute: release_stream
+      - script.execute: start_wake_word
+
+micro_wake_word:
+  id: mww
+  microphone: voice_microphone
+  stop_after_detection: true
+  ring_buffer_duration: 800ms
+  models:
+    - model: okay_nabu
+  on_wake_word_detected:
+    - if:
+        condition:
+          and:
+            - switch.is_off: mute_microphone
+            - lambda: return !id(changing_engine) && id(wake_engine).current_option() == "On device";
+        then:
+          - lambda: ESP_LOGW("va", "ms=%lu wake_word_detected word=%s", (unsigned long) millis(), wake_word.c_str());
+          - voice_assistant.start:
+              wake_word: !lambda return wake_word;
+
+voice_assistant:
+  id: va
+  microphone: voice_microphone
+  media_player: external_media_player
+  micro_wake_word: mww
+  noise_suppression_level: 2
+  auto_gain: 31dBFS
+  volume_multiplier: 2.0
+  on_client_connected:
+    - script.execute: start_wake_word
+  on_client_disconnected:
+    - micro_wake_word.stop:
+        id: mww
+    - script.stop: reset_wake_word
+    - script.stop: turn_timeout
+    - script.stop: finish_reply
+    - lambda: id(changing_engine) = false;
+    - script.execute: complete_turn
+  on_start:
+    - lambda: ESP_LOGW("va", "ms=%lu on_start", (unsigned long) millis());
+    - if:
+        condition:
+          lambda: return id(wake_engine).current_option() == "On device";
+        then:
+          - script.execute: pause_stream
+          - script.execute: turn_timeout
+  on_wake_word_detected:
+    - lambda: ESP_LOGW("va", "ms=%lu ha_wake_word_detected", (unsigned long) millis());
+  on_listening:
+    - script.stop: finish_reply
+    - lambda: |-
+        id(reply_pending) = false;
+        id(reply_announced) = false;
+        ESP_LOGW("va", "ms=%lu on_listening", (unsigned long) millis());
+    - script.execute: pause_stream
+    - script.execute: turn_timeout
+  on_stt_vad_start:
+    - lambda: ESP_LOGW("va", "ms=%lu on_stt_vad_start", (unsigned long) millis());
+  on_stt_vad_end:
+    - lambda: ESP_LOGW("va", "ms=%lu on_stt_vad_end", (unsigned long) millis());
+  on_stt_end:
+    - lambda: ESP_LOGW("va", "ms=%lu on_stt_end", (unsigned long) millis());
+  on_tts_start:
+    - lambda: |-
+        id(reply_pending) = true;
+        ESP_LOGW("va", "ms=%lu on_tts_start", (unsigned long) millis());
+  on_tts_end:
+    - lambda: ESP_LOGW("va", "ms=%lu on_tts_end", (unsigned long) millis());
+  on_end:
+    - lambda: ESP_LOGW("va", "ms=%lu on_end", (unsigned long) millis());
+    - if:
+        condition:
+          script.is_running: turn_timeout
+        then:
+          - script.execute: finish_reply
+  on_error:
+    - lambda: ESP_LOGW("va", "ms=%lu on_error code=%s", (unsigned long) millis(), code.c_str());
+    - script.stop: turn_timeout
+    - script.stop: finish_reply
+    - script.execute: complete_turn
+    - if:
+        condition:
+          lambda: return !id(changing_engine);
+        then:
+          - script.execute: reset_wake_word
+
+interval:
+  - interval: 30s
+    then:
+      - lambda: |-
+          ESP_LOGI("heap", "ms=%lu internal=%u dma_internal=%u psram=%u",
+                   (unsigned long) millis(),
+                   (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                   (unsigned) heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                   (unsigned) heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
