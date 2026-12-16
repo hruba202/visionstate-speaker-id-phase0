@@ -15,6 +15,8 @@ import sys
 import urllib.request
 from uuid import uuid4
 
+from pause_matching import epoch, logged_pauses, match_segments
+
 KIT = Path(__file__).resolve().parents[1]
 TOOLS = KIT / "tools"
 LOCAL = KIT / "local"
@@ -73,8 +75,19 @@ def verified_model():
     return None
 
 
-def install_commands(python, system, machine):
-    pair = ["torch==2.6.0", "torchaudio==2.6.0"]
+def torch_release(version):
+    if version in ((3, 11), (3, 12)):
+        return "2.6.0"
+    if version in ((3, 13), (3, 14)):
+        return "2.11.0"
+    return None
+
+
+def install_commands(python, system, machine, version):
+    release = torch_release(version)
+    if release is None:
+        return None
+    pair = [f"torch=={release}", f"torchaudio=={release}"]
     if system in ("Windows", "Linux") and machine.lower() in ("amd64", "x86_64"):
         pair += ["--index-url", "https://download.pytorch.org/whl/cpu"]
     elif system != "Darwin" or machine.lower() != "arm64":
@@ -87,12 +100,21 @@ def setup():
     python = usable_python()
     if not python:
         target = python_in_venv()
-        commands = install_commands(target, platform.system(), platform.machine())
-        if not commands or sys.version_info[:2] not in ((3, 11), (3, 12)):
-            print("Automatic setup needs Python 3.11 or 3.12 and supported CPU wheels. "
+        version = sys.version_info[:2]
+        if target.is_file():
+            probe = subprocess.run([str(target), "-c", "import sys; print(sys.version_info.major, sys.version_info.minor)"],
+                                   capture_output=True, text=True)
+            if probe.returncode:
+                print("The existing .venv could not start. Use a fresh kit folder or repair that environment.")
+                return
+            version = tuple(map(int, probe.stdout.split()))
+        commands = install_commands(target, platform.system(), platform.machine(), version)
+        if not commands:
+            print("Automatic setup needs Python 3.11 through 3.14 and supported CPU wheels. "
                   "Use a compatible environment with matching torch and torchaudio and launch again.")
             return
-        print("Setup uses .venv and downloads CPU PyTorch/TorchAudio 2.6.0, NumPy, ONNX Runtime, PyYAML and aioesphomeapi.")
+        print(f"Setup uses .venv and downloads CPU PyTorch/TorchAudio {torch_release(version)}, "
+              "NumPy, ONNX Runtime, PyYAML and aioesphomeapi.")
         if not confirm("Install these dependencies?"):
             return
         if not target.is_file() and subprocess.run([sys.executable, "-m", "venv", str(KIT / ".venv")]).returncode:
@@ -178,21 +200,46 @@ def candidate_pauses(wav):
     return pauses, has_log
 
 
-def confirm_pauses(wav):
+def match_recordings(wavs):
+    segments, logs = {}, {}
+    for wav in wavs:
+        if not all(wav.with_suffix(suffix).is_file() for suffix in (".json", ".zeros.csv")):
+            continue
+        pauses, has_log = candidate_pauses(wav)
+        if has_log:
+            meta = read_json(wav.with_suffix(".json"))
+            log = wav.parent / meta["device_log"]
+            if log not in logs:
+                logs[log] = logged_pauses(log.read_text(encoding="utf-8-sig").splitlines())
+            segments[wav] = (log, epoch(meta["start_wall_iso"]), int(meta["samples"]), pauses)
+    return match_segments(segments, logs)
+
+
+def confirm_pauses(wav, matched=(), statuses=None):
     pauses, has_log = candidate_pauses(wav)
     print(f"{len(pauses)} candidate pauses.")
     if not pauses:
         print("B1 needs a compatible VisionState pause feature enabled during Assist.")
         return []
-    print("Firmware timing unverified. Confirm only turns you observed complete.")
-    if has_log:
-        print("A device log is available locally. Its events are not matched in this release.")
+    statuses = statuses or {}
+    if not matched:
+        print("No unique firmware match was found. Confirm only turns you observed complete.")
+    if not has_log:
+        print("Firmware timing unverified. No usable device log was found.")
     for i, (start, _, duration, complete) in pauses.items():
-        note = "" if complete else " (touches a capture boundary and cannot be selected)"
-        print(f"  {i}: {start / 16000:.2f} s, duration {duration:.2f} s{note}")
+        note = statuses.get((wav, i), "unverified")
+        if not complete:
+            note = "touches a capture boundary and cannot be selected"
+        print(f"  {i}: {start / 16000:.2f} s, duration {duration:.2f} s ({note})")
     eligible = {i for i, value in pauses.items() if value[3]}
-    entry = input("Confirm these by number (e.g. 1,3,4), 'all' for all complete candidates, or blank for none: ")
-    selected = eligible if entry.strip().lower() == "all" else parse_numbers(entry, eligible)
+    entry = input("Confirm by number (e.g. 1,3), 'all' for all complete candidates, "
+                  "'matched' for the unique log matches, or blank for none: ").strip().lower()
+    if entry == "matched":
+        selected = set(matched) & eligible
+    elif entry == "all":
+        selected = eligible
+    else:
+        selected = parse_numbers(entry, eligible)
     if selected:
         exclusions = parse_numbers(input("Exclude any failed turns by number (blank for none): "), selected)
         selected -= exclusions
@@ -265,7 +312,8 @@ def review(run_dir):
         print("No WAV available. Check stream enablement, credentials and the listener slot, then record again.")
         return
     if len(wavs) > 1:
-        print(f"{len(wavs)} WAV segments after reconnection. Review each segment independently.")
+        print(f"{len(wavs)} WAV segments after reconnection. Shared log matches are checked across segments.")
+    matches, statuses = match_recordings(wavs)
     for wav in wavs:
         if not all(wav.with_suffix(suffix).is_file() for suffix in (".json", ".zeros.csv")):
             print("A segment lacks recorder sidecars and cannot be included.")
@@ -274,11 +322,13 @@ def review(run_dir):
         if path.exists() and not confirm("Replace this segment's previous manual confirmation?"):
             continue
         try:
-            accepted = confirm_pauses(wav)
+            accepted = confirm_pauses(wav, matches.get(wav, ()), statuses)
         except ValueError as error:
             print(error)
             continue
-        save_json(path, {"accepted_run_ids": accepted, "firmware_timing_verified": False})
+        matched = sorted(set(accepted) & matches.get(wav, set()))
+        save_json(path, {"accepted_run_ids": accepted, "log_matched_run_ids": matched,
+                         "firmware_timing_verified": bool(accepted) and len(accepted) == len(matched)})
 
 
 def csv_output(path, fields, rows):
@@ -404,10 +454,10 @@ def elapsed_hours(starts, mode):
     return round((min(day2) - min(day1)).total_seconds() / 3600) if day1 and day2 else None
 
 
-def render_summary(results, profiles, hours, hardware=""):
+def render_summary(results, profiles, hours, hardware="", verification=None):
     lines = ["# VisionState Phase 0 — single-speaker pilot", "",
              "One speaker. This pilot measures same-speaker repeatability. Identification accuracy and false accepts require other speakers.",
-             "Pauses were confirmed manually. Firmware timing was unverified.", ""]
+             "Pause candidates were reviewed by the tester. Only unique completed log pairs are treated as matched.", ""]
     if hardware:
         lines.extend([f"Hardware / microphone: {hardware}", ""])
     for mode in MODES:
@@ -421,6 +471,10 @@ def render_summary(results, profiles, hours, hardware=""):
         lines.extend([f"## {MODES[mode]}", "", f"Conditions: {condition}."])
         if hours.get(mode) is not None:
             lines.append(f"Day 1 development to day 2 test: about {hours[mode]} hours.")
+        matched, total = (verification or {}).get(mode, (0, 0))
+        if total:
+            lines.append(f"Confirmed pauses with unique firmware-log match: {matched}/{total}. "
+                         "Host buffering and log delivery affect timestamp alignment.")
         lines.extend(["", "Each cell shows median cosine, interquartile range and sample count.",
                       "", "| Window | Comparison | Median | IQR | n |", "| --- | --- | ---: | ---: | ---: |"])
         labels = {
@@ -448,7 +502,7 @@ def render_summary(results, profiles, hours, hardware=""):
 
 def evaluate(settings, python, model):
     rows, starts = generate_inputs(LOCAL)
-    results, profiles, hours = {}, {}, {}
+    results, profiles, hours, verification = {}, {}, {}, {}
     for mode in MODES:
         mode_rows = [r for r in rows if r["ww_mode"] == mode]
         groups = {(r["day"], r["role"]) for r in mode_rows}
@@ -479,6 +533,9 @@ def evaluate(settings, python, model):
             print(f"{MODES[mode]}: " + pilot_error(proc.stderr))
         else:
             results[mode] = json.loads(proc.stdout)
+            reviews = [read_json((LOCAL / row["file"]).with_suffix(".review.json")) for row in mode_rows]
+            verification[mode] = (sum(len(item.get("log_matched_run_ids", [])) for item in reviews),
+                                  sum(len(item["accepted_run_ids"]) for item in reviews))
     if not results:
         print("No summary was exported. Complete at least one wake mode.")
         return
@@ -498,7 +555,7 @@ def evaluate(settings, python, model):
             continue
         break
     while True:
-        preview = render_summary(results, profiles, hours, hardware)
+        preview = render_summary(results, profiles, hours, hardware, verification)
         print("\n" + preview)
         options = "[e] export, [c] clear hardware and preview again, [q] cancel: "
         action = input(options).strip().lower()
@@ -514,10 +571,29 @@ def evaluate(settings, python, model):
             return
 
 
+def run_stream_probe():
+    from types import SimpleNamespace
+    from record_stream import credentials
+    from stream_check import probe
+
+    settings = read_json(LOCAL / "launcher-config.json")
+    config = SimpleNamespace(user=settings["username"] or None,
+                             secrets=Path(settings["secrets"]) if settings["secrets"] else None)
+    try:
+        user, password, _ = credentials(config)
+        print(probe(settings["host"], settings["port"], user, password))
+    except (OSError, ImportError, ValueError):
+        print("Could not read stream credentials. Check the existing secrets file or repeat Connect.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preflight", choices=MODES, help=argparse.SUPPRESS)
+    parser.add_argument("--stream-probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.stream_probe:
+        run_stream_probe()
+        return
     if args.preflight:
         preflight(LOCAL, args.preflight)
         return
@@ -530,7 +606,7 @@ def main():
         try:
             print("\nVisionState Phase 0")
             print("1. Setup   2. Connect and set conditions   3. Record a session")
-            print("4. Review saved pauses   5. Evaluate and review export   0. Exit")
+            print("4. Review saved pauses   5. Evaluate and review export   6. Check stream (5 seconds)   0. Exit")
             choice = input("Choose: ").strip()
             if choice == "0":
                 return
@@ -560,6 +636,15 @@ def main():
                     if not 1 <= index <= len(sessions):
                         raise ValueError("Choose a listed session.")
                     review(sessions[index - 1].parent)
+            elif choice == "6":
+                if not settings:
+                    print("Set the stream connection first.")
+                elif python := usable_python():
+                    print("Free the listener slot first. Speak briefly to check that the stream carries audio.")
+                    env, _ = secrets_environment(settings, python)
+                    subprocess.run([str(python), "-B", __file__, "--stream-probe"], env=env)
+                else:
+                    print("Run Setup first to prepare Python dependencies.")
             elif choice == "5":
                 python, model = usable_python(), verified_model()
                 if not python or not model:

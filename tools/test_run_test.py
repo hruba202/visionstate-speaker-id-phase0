@@ -36,6 +36,17 @@ class LauncherTests(unittest.TestCase):
         with patch("builtins.input", side_effect=answers), contextlib.redirect_stdout(io.StringIO()):
             return app.confirm_pauses(path)
 
+    def test_setup_selects_cpu_pair_for_python_version(self):
+        for version, release in (((3, 11), "2.6.0"), ((3, 12), "2.6.0"),
+                                 ((3, 13), "2.11.0"), ((3, 14), "2.11.0")):
+            with self.subTest(version=version):
+                pair, _ = app.install_commands("python", "Windows", "AMD64", version)
+                self.assertIn(f"torch=={release}", pair)
+                self.assertIn(f"torchaudio=={release}", pair)
+                self.assertIn("https://download.pytorch.org/whl/cpu", pair)
+        self.assertIsNone(app.install_commands("python", "Windows", "ARM64", (3, 14)))
+        self.assertIsNone(app.install_commands("python", "Linux", "x86_64", (3, 15)))
+
     def test_valid_series(self):
         self.assertEqual(app.validated_session("ha", "4"), ("d3", "test"))
         for mode, series in (("other","1"), ("dev","5")):
@@ -119,6 +130,7 @@ class LauncherTests(unittest.TestCase):
         settings = {"host": "sensor.example", "device": "test-node"}
         for row in rows:
             app.save_json((self.base / row["file"]).with_suffix(".json"), {"host": "sensor.example"})
+            app.save_json((self.base / row["file"]).with_suffix(".review.json"), {"accepted_run_ids": [1], "log_matched_run_ids": [1]})
         output = io.StringIO()
         with (patch.object(app, "LOCAL", self.base),
               patch.object(app, "generate_inputs", return_value=(rows, {})),

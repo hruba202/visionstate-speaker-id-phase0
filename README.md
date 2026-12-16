@@ -4,10 +4,10 @@
 
 1. Use an existing VisionState microphone stream with assistant pause support, one consenting speaker, Python 3.11+ and a computer on the same LAN. Leave the firmware as it is.
 2. On Windows run `run-test.cmd`. On macOS or Linux run `sh /path/to/kit/run-test.sh`. Quote the path if it contains spaces.
-3. Choose **Setup**, review the download prompts, then choose **Connect and set conditions**. Supply an existing ESPHome secrets file or use the masked password prompt when recording.
+3. Choose **Setup**, review the download prompts, then choose **Connect and set conditions**. Supply an existing ESPHome secrets file or use the masked password prompt when recording. Choose **Check stream (5 seconds)** and speak briefly to check the signal.
 4. Choose **Record a session**. Keep the same panel, position, phrase, noise and gain across days. Start with the wake mode you already use.
 5. On **day 1**, record separate enrollment and development series. On **day 2**, record an independent test series. Aim for 10–12 usable turns in each. An optional **day 3** tests enrollment from multiple days. Repeat for the other wake mode if available.
-6. Confirm the candidate pauses you observed. Exclude failed turns. After a reconnect review each WAV segment separately.
+6. Review candidate pauses. Type `matched` to confirm the proposed unique log matches, or select pauses manually. Exclude failed turns.
 7. Choose **Evaluate and review export**. Read the full preview, optionally clear the hardware field and preview again, then export. Share only `local/summary.md`.
 
 ## Optional / advanced
@@ -21,13 +21,24 @@ The launcher generates its own manifest and annotations. It can regenerate
 them from structured session metadata and saved confirmations. Manual CSVs
 are separate.
 
-The Stage 1 menu offers manual confirmation only. A capture boundary is
-incomplete and cannot be accepted. A firmware log, when present, stays
-local and is not matched automatically. Stream check and automatic matching
-are reserved for Stage 2.
+The five-second stream check is read-only. It reports HTTP errors, silence,
+and approximate RMS and peak. The WAV header can declare a supported format.
+For declared raw audio the check assumes 16 kHz, mono, signed 16-bit
+little-endian PCM. Its format remains unverified. Pilot recording still
+requires a compatible WAV stream.
 
-Setup supports automatic CPU wheels for Python 3.11 and 3.12 on Windows
-and Linux x86-64 and Apple Silicon macOS. Other setups can use a compatible
+When a device log includes timestamped pause, reply-finished and release
+marks, the launcher proposes matches only when both time and duration agree
+and each audio pause and logged turn has one possible partner. Shared logs
+are checked across reconnect segments. Missing, incomplete and ambiguous
+events require manual review. Capture-boundary pauses cannot be selected.
+Short network and buffering delays are allowed, so a valid turn with
+a large clock offset or unsupported log format may need manual confirmation.
+The summary reports how many confirmed pauses had unique firmware matches.
+
+Setup offers CPU dependencies for Python 3.11 through 3.14 on Windows and
+Linux x86-64 and Apple Silicon macOS. It selects PyTorch/TorchAudio 2.6.0
+for Python 3.11 to 3.12 and 2.11.0 for Python 3.13 to 3.14. Other setups can use a compatible
 environment with NumPy, ONNX Runtime, PyYAML, aioesphomeapi and matching
 CPU builds of PyTorch and TorchAudio. Start the launcher using that Python.
 The pinned WeSpeaker revision and hash are checked in both Setup and the
